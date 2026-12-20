@@ -7,7 +7,8 @@ block and the Pixtral encoder. The streams and every activation stay float32.
 
 Weights come from a .basalt pack (`--pack`: the engine's own weights, MXFP8 dequantized) or from the release itself
 (`--checkpoint`: BF16 dense weights, the projections with block scales rounded to MXFP8 under them as the reference
-implementation does on load). The routed experts are the release's MXFP4 in both.
+implementation does on load). The routed experts are the release's MXFP4 in both. In checkpoint mode, token
+embeddings are read from the original BF16 rows, even if the accompanying pack stores them in MXFP8.
 
     python tools/mistral5_reference.py --pack M.basalt --tokens 1,2,3 --generate 32           # greedy tokens
     python tools/mistral5_reference.py --pack M.basalt --cases cases.json --out ref.json       # prompts -> greedy ids
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import operator
 import os
 import pathlib
 import struct
@@ -100,6 +102,13 @@ def relu2(x: torch.Tensor, cap: float) -> torch.Tensor:
 # ---------------------------------------------------------------------------------------------------- weights
 
 
+def _token_rows(ids, vocab: int) -> list[int]:
+    rows = [operator.index(i) for i in ids]
+    if any(i < 0 or i >= vocab for i in rows):
+        raise ValueError("token_embd: token ID outside vocabulary")
+    return rows
+
+
 class PackWeights:
     """Tensors of a .basalt pack by Basalt name, as float32 (MXFP8 and BF16 widened)."""
 
@@ -109,7 +118,7 @@ class PackWeights:
         self.meta = json.loads(self.mf.read("meta"))
         self.kv = self.meta["gguf_kv"]
         self.tens = self.meta["tensors"]
-        self.gpath, self.goff, _ = self.mf.at("gguf")
+        self.gpath, self.goff, self.gsize = self.mf.at("gguf")
         self.epath, self.eoff, self.esize = self.mf.at("experts")
         lay = self.mf.read("experts.layout").decode().splitlines()
         self.elayers = {}
@@ -139,13 +148,29 @@ class PackWeights:
 
     def embed_rows(self, ids) -> torch.Tensor:
         t = self.tens["token_embd"]
-        H = t["shape"][0]
-        out = []
-        for i in ids:
-            o = self.goff + t["offset"] + int(i) * H * 2
-            u = torch.from_numpy(np.asarray(self.gmap[o:o + 2 * H]).view("<u2").astype(np.int32) << 16)
-            out.append(u.view(torch.float32))
-        return torch.stack(out)
+        shape = t["shape"]
+        if len(shape) != 2 or any(type(x) is not int or x <= 0 for x in shape):
+            raise ValueError("token_embd: expected [width, vocab] shape")
+        width, vocab = shape
+        kind = (t["type"], t["type_id"])
+        if kind == ("BF16", 30):
+            stride = 2 * width
+        elif kind == ("MXFP8", 46) and width % 128 == 0:
+            stride = width // 128 * 132
+        else:
+            raise ValueError("token_embd: expected BF16 or MXFP8 with width divisible by 128")
+        off, size = t["offset"], t["bytes"]
+        if (type(off) is not int or type(size) is not int or off < 0 or size != vocab * stride
+                or off + size > self.gsize or self.goff + off + size > self.gmap.size):
+            raise ValueError("token_embd: offset or byte count outside layout")
+        rows = _token_rows(ids, vocab)
+        raw = np.empty((len(rows), stride), dtype=np.uint8)
+        for dst, i in zip(raw, rows):
+            start = self.goff + off + i * stride
+            dst[:] = self.gmap[start:start + stride]
+        if kind == ("MXFP8", 46):
+            return mxfp8_dequant(raw, len(rows), width)
+        return torch.from_numpy(raw.view("<u2").astype(np.int32) << 16).view(torch.float32)
 
     def expert(self, layer: int, e: int, latent: int, ff: int):
         off, blob = self.elayers[layer]
@@ -163,6 +188,7 @@ class CheckpointWeights(PackWeights):
         import checkpoint_mistral5 as M
         self.M = M
         self.ck = M.Checkpoint(ckdir)
+        self.embed_shape = self.ck.need("tok_embeddings.weight", "BF16")[3]
         g = M.Geometry(self.ck.params)
         self.plan = {n: (ty, shp, fn) for n, ty, shp, fn, _ in M.Plan(self.ck, g, vision=True).items}
 
@@ -181,6 +207,14 @@ class CheckpointWeights(PackWeights):
             q = fp8_round((w.reshape(w.shape[0], -1, 32) / sc[..., None]).reshape(w.shape))
             parts.append((q.reshape(w.shape[0], -1, 32) * sc[..., None]).reshape(w.shape))
         return torch.cat(parts, 0)
+
+    def embed_rows(self, ids) -> torch.Tensor:
+        vocab, width = self.embed_shape
+        rows = _token_rows(ids, vocab)
+        out = np.empty((len(rows), width), dtype=np.float32)
+        for dst, i in zip(out, rows):
+            dst[:] = self.ck.values("tok_embeddings.weight", (i, i + 1))[0]
+        return torch.from_numpy(out)
 
 
 # ---------------------------------------------------------------------------------------------------- model
