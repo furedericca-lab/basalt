@@ -15,3 +15,20 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## Fork upkeep: Nano MXFP8
+
+- Keep fork `main` an exact fast-forward mirror of fetched upstream `main`; keep fork work on `nano-mxfp8-embed-vision`.
+  Merge fresh upstream into the published branch. Never amend shared commits, rebase a published branch, or force-push.
+- On every sync, audit each fork delta from the merge base against upstream behavior and format/API compatibility.
+  Keep unimplemented pieces, reduce partially upstreamed pieces to the residual, and retire only tested, equivalent
+  behavior in a new commit. Prefer the upstream shared implementation and do not duplicate its refactors or tests.
+- Preserve the Nano pack's two targets: token embedding and the four large Pixtral projections only.
+  Check converter and verifier allowlists, row/scale layouts, and byte identity for routed experts, MTP weights, router,
+  tokenizer and other untargeted tensors. Retain old BF16 pack loading, `--no-vision` and the existing serving API.
+- Recheck embedding lookups through direct/graph/batch prompt and single/batch MTP after scheduling or scratch changes.
+  For vision, keep the native Blackwell MXFP8 projection path, the legacy BF16 path and the dense/cross-chunk coverage.
+  Preserve both suites when upstream moves parity helpers. Check shared MXFP8 changes to tiling, scales and stream order.
+- Rerun the converter/verifier and Torch regressions plus CUDA compilation for touched code. Record evidence and gaps
+  in the [Nano scope](.scopes/nano-mxfp8-embed-vision/nano-mxfp8-embed-vision-contract.md); use its linked handoff for
+  hardware parity, text/MTP, OCR and ABBA checks. CPU and compile results do not establish hardware quality or speed.
