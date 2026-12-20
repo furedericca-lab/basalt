@@ -283,12 +283,16 @@ int sdsa_pass_rows(int limit, void* stream);
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
 
-// ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
+// ---- [vision] the image encoder's glue (between MXFP8 and cuBLAS products). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
+/// The same vision operations writing MXFP8 activation planes (prefill::mxfp8::act_bytes; widths a multiple of 128).
+void v_rms_mxfp8(const float* x, const float* w, int rows, int n, float eps, void* out, void* stream);
+void v_bf16_mxfp8(const uint16_t* x, int rows, int n, void* out, void* stream);
+void v_swiglu_mxfp8(const float* gu, int rows, int f, void* out, void* stream);
 /// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
 /// table: a row at grid (y, x) of a grid `gx` wide turns pair i (values 2i, 2i + 1) of a head by y * f(2i) when
 /// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).

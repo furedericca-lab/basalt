@@ -5,15 +5,19 @@ picture in an earlier turn that a later turn asks about, and the decode speed of
 
 Each answer is checked for the words the picture makes certain (the shapes, colours and text the images in DIR show);
 the answers are saved so two runs (two builds) can be held side by side with --compare A.json B.json.
-Stdlib only; DIR holds the pictures `tools/mistral5_vision_gate.py --make DIR` draws with Pillow."""
+Stdlib only; DIR holds the pictures `tools/mistral5_vision_gate.py --make --images DIR` draws with Pillow."""
 import argparse
 import base64
 import json
 import mimetypes
 import pathlib
+import re
 import sys
 import time
 import urllib.request
+
+CHUNK_TAIL_IMAGE = "chunk_tail_digits.png"
+CHUNK_TAIL_DIGITS = "42071"
 
 # name -> (question, words of which every group needs one in the answer; answers are lower-cased)
 CASES = {
@@ -28,6 +32,7 @@ CASES = {
     "cpugraph.jpg": ("What kind of image is this? Answer in one sentence.", [["graph", "chart", "plot", "cpu", "usage"]]),
     "diagram.jpg": ("Describe this diagram in two sentences.", [["diagram", "box", "arrow", "flow", "node", "block", "chart", "component", "decode", "prefill"]]),
     "tiny.png": ("What color is this image?", [["yellow", "orange", "gold", "amber"]]),
+    CHUNK_TAIL_IMAGE: ("Read the five digits in this image. Reply with digits only.", [[CHUNK_TAIL_DIGITS]]),
 }
 
 
@@ -86,7 +91,11 @@ def make(d):
         dr.rectangle((60 + i * 120, 380 - h, 140 + i * 120, 380), fill=(40, 90, 200))
     dr.text((260, 10), "SALES", font=f(36), fill="black"); im.save(d / "bar_chart.png")
     im, dr = new(56, 56, (255, 200, 0)); im.save(d / "tiny.png")
-    print("drew 9 pictures in", d, "(cpugraph.jpg and diagram.jpg are real pictures: add two of your own)")
+    # 27 x 21 merged cells = 2,268 encoder patches. Keep the digits beyond patch 2,048 in raster order.
+    im, dr = new(756, 588)
+    dr.text((48, 538), CHUNK_TAIL_DIGITS, font=f(54), fill="black", anchor="lt")
+    im.save(d / CHUNK_TAIL_IMAGE)
+    print("drew 10 pictures in", d, "(cpugraph.jpg and diagram.jpg are real pictures: add two of your own)")
 
 
 def run(base, d):
@@ -100,6 +109,8 @@ def run(base, d):
         m = r["choices"][0]["message"]
         ans = (m.get("content") or "")
         ok = all(any(w in ans.lower() for w in g) for g in groups)
+        if name == CHUNK_TAIL_IMAGE:
+            ok = CHUNK_TAIL_DIGITS in re.findall(r"\d+", ans)
         fails += not ok
         out[name] = {"q": q, "answer": ans, "reasoning": m.get("reasoning_content"), "ok": ok, "prompt_tokens": r["usage"]["prompt_tokens"]}
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {ans.strip()[:110]!r} ({r['usage']['prompt_tokens']} prompt tokens)", flush=True)

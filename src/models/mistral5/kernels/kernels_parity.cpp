@@ -19,6 +19,7 @@
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
+#include "vision_mxfp8_parity.hpp"
 
 #include <cuda_runtime.h>
 
@@ -47,10 +48,11 @@ void expect(bool ok, const char* what) {
 }
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
-// Together these cover the selected token rows used by the prompt and MTP, and the bounded vision
-// scratch. Distinct scales per 32 numbers and non-monotonic ids detect stride and lane-order errors.
+// Prompt and MTP share this gather. Varied block scales and token ids detect stride and lane-order errors.
 void test_mxfp8_rows() {
-    constexpr int W = 512, N = 3;
+    constexpr int W = 3072, N = 3;
+    expect(basalt::kernels::embed_type_supported(46) && basalt::kernels::iq_row_bytes(46, W) == W / 128 * 132,
+           "MXFP8 embedding dispatch and row stride");
     std::vector<uint8_t> packed(N * (W / 128) * 132);
     std::vector<float> ref(N * W);
     for (int b = 0; b < N * W / 128; ++b) {
@@ -66,19 +68,16 @@ void test_mxfp8_rows() {
     auto* input = dev(packed);
     auto* tokens = dev(ids);
     auto* rows = zeros<float>(ids.size() * W);
-    auto* wide = zeros<uint16_t>(N * W);
     basalt::kernels::iq_embed_rows(46, input, W / 128 * 132, tokens, ids.size(), W, rows, nullptr);
-    basalt::kernels::mxfp8_to_bf16(input, N * W, wide, nullptr);
     const auto got = host(rows, ids.size() * W);
-    const auto mat = host(wide, N * W);
+    basalt::kernels::iq_embed_rows(46, input, W / 128 * 132, tokens, 1, W, rows, nullptr);
+    const auto one = host(rows, W);
+    expect(std::equal(one.begin(), one.end(), got.begin()), "MXFP8 row matches alone and in a batch");
     bool ok = true;
     for (size_t r = 0; r < ids.size(); ++r)
         for (int i = 0; i < W; ++i) ok = ok && (got[r * W + i] == ref[ids[r] * W + i]);
     expect(ok, "MXFP8 selected rows: reference order and scales");
-    ok = true;
-    for (int i = 0; i < N * W; ++i) ok = ok && (bf16(mat[i]) == ref[i]);
-    expect(ok, "MXFP8 vision staging: BF16 equals reference");
-    cudaFree(input); cudaFree(tokens); cudaFree(rows); cudaFree(wide);
+    cudaFree(input); cudaFree(tokens); cudaFree(rows);
 }
 
 void test_residual() {
@@ -1016,6 +1015,9 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
+        expect(vision_mxfp8_activations(), "vision native MXFP8 activation planes");
+        expect(vision_mxfp8_products(), "vision native MXFP8 products, tail and residual");
+        expect(vision_mxfp8_dense_bf16(), "vision native MXFP8 dense products against cuBLAS BF16");
         test_head_screen();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();

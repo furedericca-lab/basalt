@@ -4,9 +4,9 @@
     python tools/mistral5_vision_parity.py --pack PACK --dir OUT
 
 The reference's rows are saved beside them as imgN.ref.npy. For each picture: the rows' cosine to the reference's, the smallest and the mean over rows, and the relative L2 error.
-Exits 1 when a picture's mean cosine is below --min-cos or its relative L2 error above --max-rel. The engine keeps the tower's
-activations in BF16 with FP32 accumulation, so single rows whose reference norm is small can sit well below the mean; the
-same tower run in BF16 in torch is about twice as far from the FP32 reference as the engine is."""
+Exits 1 when a picture's mean cosine is below --min-cos or its relative L2 error above --max-rel. The oracle uses
+float32 activations with the stored (possibly dequantized) weights. The runtime uses BF16 attention, and W8A8 projections
+for MXFP8 packs. Use the same pack across engine builds when measuring the effect of activation quantization."""
 import argparse
 import glob
 import pathlib
@@ -30,9 +30,12 @@ def main():
     if a.threads:
         torch.set_num_threads(a.threads)
     torch.set_grad_enabled(False)
+    images = sorted(glob.glob(a.dir + "/img*.planar.npy"), key=lambda p: int(pathlib.Path(p).name[3:].split(".")[0]))
+    if not images:
+        ap.error("no img*.planar.npy fixtures in --dir")
     ref = R.Reference(R.PackWeights(a.pack), fp8_kv=True)
     bad = 0
-    for f in sorted(glob.glob(a.dir + "/img*.planar.npy"), key=lambda p: int(pathlib.Path(p).name[3:].split(".")[0])):
+    for f in images:
         mine = np.load(f.replace(".planar.", ".rows."))
         want = ref.vision(torch.from_numpy(np.load(f)).float()).numpy()
         np.save(f.replace(".planar.", ".ref."), want)

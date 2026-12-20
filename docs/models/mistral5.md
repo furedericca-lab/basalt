@@ -126,8 +126,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 ## Vision
 
 `--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights staged in page-locked RAM. In the original BF16 pack the staging was 3.1 GiB and a picture borrowed
-up to 0.85 GiB on the card during encoding. The fork keeps the block matrices packed on the host and widens only the active
-products on the card; see [the handoff](../precision/mistral5-nano-handoff.md) for expected sizes and outstanding GPU measurements. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
+up to 0.85 GiB on the card during encoding. The fork streams packed matrices and runs the four block projections with
+Blackwell MXFP8 tensor cores (W8A8). The attention score and value products, merger and adapter still use cuBLAS; the old
+BF16 pack continues to use BF16 projections. See [the handoff](../precision/mistral5-nano-handoff.md) for acceptance and
+outstanding GPU measurements. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
 

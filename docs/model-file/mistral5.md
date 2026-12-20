@@ -14,7 +14,8 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
 ```
 
 New Nano conversions store the token embedding and the Pixtral blocks’ large attention/MLP matrices in MXFP8 by
-default; there are no precision flags. Convert and run with the same fork version. See the
+default; there are no precision flags. The fork's native vision encoder consumes those projection weights in place. Use a
+current fork binary to run the pack. See the
 [Blackfrost handoff and local acceptance commands](../precision/mistral5-nano-handoff.md).
 
 To convert it yourself:

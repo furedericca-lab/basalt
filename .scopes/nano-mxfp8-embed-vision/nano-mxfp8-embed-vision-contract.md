@@ -10,11 +10,11 @@ User fork: furedericca-lab/basalt; reference revision: b83c230ecebb8073100662a6c
 
 ## Findings
 
-The existing type-46 codec stores 132 bytes per 128 weights. Embedding/MTP lookups only need selected rows. Pixtral's BF16 GEMMs can stage a packed layer and expand one projection (or the active MLP pair) into shared scratch. A whole FP16/BF16 vocabulary or tower copy defeats the memory goal.
+The existing type-46 codec stores 132 bytes per 128 weights. Embedding/MTP lookups only need selected rows. Initial commit 61c78f97f used staged BF16 projection GEMMs for new packs. The follow-up candidate reuses the Muse encoder's Blackwell block-scaled product, quantizes only one chunk of activations, and keeps the other image stages at their former precision.
 
 ## Outcome
 
-**Model-free gate passed; this scope stays open for the Blackwell handoff.** The normal Nano converter writes the new layout, the verifier accepts both new and old packs, and the existing text-only conversion still works. Real checkpoint conversion, CUDA compilation, serving, MTP drafting and OCR have not yet been run.
+**Model-free gate passed; this scope stays open for the Blackwell handoff.** The normal Nano converter writes the new layout, the verifier accepts both new and old packs, and the existing text-only conversion still works. The follow-up also fixes the optional Torch oracle. Real checkpoint conversion, Blackwell execution, serving, MTP drafting and OCR remain unverified.
 
 The [operating procedure](../../docs/precision/mistral5-nano-handoff.md) contains the checkpoint pin and copyable conversion, verify, build, server, text, OCR and MTP checks. The [Wiki entry](../../.wiki/how-to/nano-mxfp8-pack-verification.md) explains how to decide what each check establishes.
 
@@ -26,12 +26,13 @@ The [operating procedure](../../docs/precision/mistral5-nano-handoff.md) contain
 ## Target files / modules
 
 - Converter and verifier: `tools/convert/checkpoint_mistral5.py`, `tools/convert/verify_mistral5.py`; tests in `tools/convert/test_checkpoint_mistral5.py`.
-- Nano runtime: `src/models/mistral5` embedding, prompt, batch, MTP and vision code; accelerator kernels in `src/kernels/cuda`. GPU comparison in `src/models/mistral5/kernels/kernels_parity.cpp`.
+- Nano runtime: `src/models/mistral5` embedding, prompt, batch, MTP and vision code; existing native product in `src/prefill/moe_mxfp8.cu`. GPU comparison in `src/models/mistral5/kernels/kernels_parity.cpp` and `src/models/mistral5/kernels/vision_mxfp8_parity.hpp`.
+- Optional reference: `tools/mistral5_reference.py` reads the exact pack encoding or the original checkpoint embedding. CPU tests in `tools/test_mistral5_reference.py`.
 - Format, numerical contract and handoff live under `docs/model-file`, `docs/models`, and `docs/precision`.
 
 ## Constraints
 
-Use existing pack format, type-46 codec, BF16 vision math and the normal CLI. Stage explicitly bounded buffers. No new flags for precision. Fail clearly on inconsistent layout. Do not use the original model's quality figures for this fine-tune.
+Use the existing pack format, type-46 codec, native MXFP8 product and normal CLI. Preserve BF16 for the original packs and unchanged image stages. Stage explicitly bounded buffers. No new flags for precision. Fail clearly on inconsistent layout. Do not use the original model's quality figures for this fine-tune.
 
 ## Boundaries
 
@@ -42,7 +43,8 @@ Only the token embedding and the four large projection groups (QKV, attention ou
 | Decision | Evidence Source | Evidence Strength | Conflict | Result | Confidence Reason |
 |---|---|---|---|---|---|
 | Default new Nano conversion; preserve old reads | User request; two CLI-generated fixtures | Direct for pack conversion/verification | Resolved: existing published pack uses BF16 | Select based on actual stored layout at load/verify time | Unmodified revision and candidate both produced verifiable fixtures |
-| Stream the active projection; avoid a full dequantized copy | Runtime source and buffer geometry | Source only until GPU test | None | Expand into bounded BF16 scratch; decode vocabulary rows on demand | Disk payload math is fixed; peak GPU memory and timings require measurement |
+| Use native W8A8 for packed image projections | Muse encoder and established block-scaled product; CUDA compilation | Build/source, not runtime | None | No BF16 matrix staging on the packed path; reuse scratch for one chunk of activations | Disk arithmetic is unchanged; latency/quality/resource claims still need hardware |
+| Keep a true checkpoint embedding reference | CPU Torch oracle regression | Tested with actual synthetic checkpoint and pack | Fixed: the old reader assumed BF16 | `--pack` reads encoded rows; `--checkpoint` reads source BF16 | Cases cover both layouts, rejection, prompt and draft |
 
 ## Verification surface
 
@@ -51,6 +53,7 @@ Without model downloads, run from the checkout with the repository's converter d
 ```bash
 python -m unittest discover -s tools/convert -p test_checkpoint_mistral5.py -v
 python -m unittest discover -s tools/convert -p test_convert.py -v
+python -m unittest discover -s tools -p test_mistral5_reference.py -v
 g++ -std=c++17 -Wall -Wextra -fsyntax-only -Iinclude -Isrc src/models/mistral5/pack.cpp
 ```
 
@@ -72,4 +75,6 @@ On the pinned Blackfrost weights: real pack size, resident/peak RAM and VRAM, CU
 
 - 2026-12-20: 17 Nano tests and 48 converter regression tests passed; pack translation unit passes standalone C++17 syntax checking. An independent CPU reader check matched 512/512 known E4M3 outputs across 16 scale groups. The regression suite also checks a hand-encoded two-row matrix.
 - Compared the actual old and new CLI on a deterministic, vision+MTP fixture: 9/110 tensor payloads changed; all other 101 and all tokenizer/expert sections matched. Invalid dimensions, nonfinite source, mixed formats, damaged bytes and valid checksums with invalid offsets were rejected. Both old and new packs verified against the synthetic source.
-- The two target groups saved 473,928 bytes in the fixture; it remained in the same 2 MiB section-alignment bucket and its whole pack grew 52 bytes. Full-geometry payload arithmetic gives 2.202 GiB, not measured at runtime. No CUDA compiler, GPU, or real checkpoint was available for this gate.
+- The two target groups saved 473,928 bytes in the fixture; it remained in the same 2 MiB section-alignment bucket and its whole pack grew 52 bytes. Full-geometry payload arithmetic gives 2.202 GiB, not measured at runtime. No GPU or real checkpoint was available for this gate.
+- Follow-up from 61c78f97f: corrected optional text and MTP reference rows, with three passing CPU PyTorch regressions; the prior 65 converter tests also pass. Standalone CUDA 13.5.79 builds for sm_120a compiled the changed vision and embedding-kernel units and the shared native product. The encoder, embedding callers and parity test compiled as C++ objects. The new activation, projection, tail and residual checks still require a Blackwell device. Use the same pack with the baseline and the candidate to isolate the change to vision compute.
+- Review follow-up: added a dense comparison of native MXFP8, previous-precision cuBLAS BF16 and FP64 on the same exact operands, plus an unthresholded activation-rounding diagnostic. The test compiled (C++20) and linked to official CUDA/cuBLAS; no GPU was available, so no error numbers are claimed. The generated picture's actual CPU plan is 27 × 21 cells, 2,268 raw patches, 220 after the 2,048-row boundary. The ink starts at patch 2,056 (zero-based). Encoder and API results remain GPU gates.

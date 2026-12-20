@@ -29,11 +29,19 @@ fixture covers E4M3 signs, subnormals, four scales per block and multiple rows. 
 
 For geometry 262,144 × 3,072 and 30 vision blocks of width 2,048, FF width 6,144, **payload arithmetic only**:
 embedding saves 0.727 GiB, vision saves 1.476 GiB, total 2.202 GiB. The loader keeps the embedding packed in
-mapped RAM (or VRAM on the existing fallback). The vision host staging holds packed matrices, the GPU double
-buffers stage packed layers, and one reusable BF16 scratch holds the active attention matrix or the current
-MLP pair. It does not expand the vocabulary or the entire tower. VRAM savings depend on placement and scratch;
-actual Blackfrost file size, resident host RAM, peak VRAM, throughput, image latency, MTP acceptance, and text/vision
-quality have **not** been measured here.
+mapped RAM (or VRAM when pinning fails). Packed layers stream through two GPU buffers. The native path now runs QKV,
+attention output, MLP gate/up and down on the same block-scaled product used by the Muse encoder. Activations are quantized
+per 32 values and results accumulate in FP32; BF16 score/value attention and the patch, merger and adapter are unchanged.
+The quantized activation planes for one chunk replace the old fixed BF16 matrix scratch (up to 12.375 MiB versus 72 MiB
+for this geometry, excluding small plan buffers). Actual RSS, peak VRAM, throughput, image latency, MTP acceptance and
+quality have not been measured on Blackfrost.
+
+### Optional text oracle
+
+With CPU PyTorch installed, `python -m unittest discover -s tools -p test_mistral5_reference.py -v` covers both
+embedding formats on hand-encoded rows and runs a forward/draft on a converter-made synthetic checkpoint. With
+`tools/mistral5_reference.py --pack`, the text and MTP oracle reads the selected pack rows. Add `--checkpoint` to read the
+original checkpoint's BF16 embedding rows, so the two sides do not share the same embedding quantization error.
 
 ## Phase 1: first real smoke test on a Blackwell machine
 
@@ -103,12 +111,52 @@ Require both correct answers, startup logging `MTP drafts`, and a **positive off
 instance. Zero or absent means drafting has not been demonstrated. Keep the two replies, load log, metrics,
 pack bytes and hashes, engine revision and build flags together.
 
+### Cross-chunk image and dense GPU parity
+
+`mistral5_kernels_parity` compares dense native MXFP8 and cuBLAS BF16 products against an independent FP64 dot product
+on the same exactly representable inputs (including a short tail). It separately prints max absolute and relative L2
+error caused by rounding non-exact BF16 activations; this is a diagnostic, not a quality threshold.
+
+Generate the encoder fixture before starting a server that uses the same GPUs. The 756 × 588 picture is 27 × 21
+merged cells (2,268 encoder patches, or 220 past the 2,048-row chunk); all digits are drawn in the tail region.
+Using the same pack on both builds, check the offline encoder's output and the server's actual answer:
+
+```bash
+CASE_RUN=$(mktemp -d)
+python tools/mistral5_vision_gate.py --make --images "$CASE_RUN/images"
+mkdir -p "$CASE_RUN/trace"
+build/mistral5_vision_parity "$OUT" "$CASE_RUN/trace" "$CASE_RUN/images/chunk_tail_digits.png"
+python - "$CASE_RUN/trace" <<'PY'
+import sys
+from pathlib import Path
+import numpy as np
+root = Path(sys.argv[1])
+image = np.load(root / "img0.planar.npy")
+rows = np.load(root / "img0.rows.npy")
+assert image.shape == (3, 588, 756), image.shape
+assert rows.shape == (567, 3072) and np.isfinite(rows).all(), rows.shape
+PY
+```
+
+With the test server running, use the same `$CASE_RUN`. Require the recorded tail case (not just a general pass):
+
+```bash
+python tools/mistral5_vision_gate.py --base http://127.0.0.1:18080 --images "$CASE_RUN/images" --out "$CASE_RUN/answers.json"
+python -c 'import json,sys; item=json.load(open(sys.argv[1]))["chunk_tail_digits.png"]; assert item["ok"], item["answer"]; print(item["answer"])' "$CASE_RUN/answers.json"
+```
+
+The expected digits are `42071`. File generation and the C++ plan were checked on CPU; neither the dense parity
+nor this picture's encoder/HTTP result has been run on a GPU yet.
+
 ## Phase 2: quality and resource validation
 
-Build the previous and candidate packs from the **same Blackfrost revision**. Use the candidate engine for both,
-then compare with identical context, KV, power limit, expert placement, inputs, seed, concurrency and warmup;
-run A/B/B/A and retain individual runs. Check MTP off/on, representative chart and OCR pairs, teacher-forced
-KLD/top-1 or a held-out task set, and draft acceptance. The repository's
+First isolate the native vision change: use the **same** newly converted MXFP8 pack in both engines. Baseline
+`61c78f97f65e41d86ab78c991a51f4d0b3b8fa72` expands that pack's vision weights to BF16 just before GEMM;
+the candidate uses native projections. Then, to measure the pack format change, use one engine and compare both packs made
+from the **same Blackfrost revision**. For each ABBA on one machine keep context, KV, power limit, expert placement,
+images, seed, concurrency and warmup fixed; keep all raw runs. Test small and large images and a text-only control;
+time encoder-only and time to first text separately. Compare encoder rows against a float32 oracle and check MTP off/on,
+representative chart and OCR pairs, teacher-forced KLD/top-1 or a held-out task set, and draft acceptance. The repository's
 `tools/mistral5_vision_gate.py --make --images DIR` and
 `--base http://127.0.0.1:18080 --images DIR --out OUTPUT.json` exercise labelled vision cases.
 Measure pack bytes (all parts), steady and peak host RSS, per-card peak VRAM, time to first text, generated

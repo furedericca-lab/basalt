@@ -1,6 +1,7 @@
-// src/models/mistral5/kernels/vision.cu - the image encoder's glue between its cuBLAS products
+// src/models/mistral5/kernels/vision.cu - the image encoder's glue between its projection and attention products
 // (basalt/models/mistral5/kernels.hpp). A block per row where a row reduces, its sums in a fixed order.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 namespace basalt::models::mistral5 {
 namespace {
 
+namespace mx = basalt::prefill::mxfp8;
 constexpr int kThreads = 256;
 
 void check(const char* what) {
@@ -58,13 +60,26 @@ __global__ void patches_kernel(const float* planar, int gx, int gy, int patch, f
     }
 }
 
-__global__ void rms_bf16_kernel(const float* x, const float* w, int n, float eps, uint16_t* out) {
+template<bool Packed>
+__global__ void rms_rows_kernel(const float* x, const float* w, int n, float eps, void* out) {
     __shared__ float red[32];
     const float* xr = x + (size_t) blockIdx.x * n;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
     const float inv = rsqrtf(block_sum(ss, red) / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) blockIdx.x * n + i] = to_bf16(xr[i] * inv * w[i]);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const size_t pos = (size_t) blockIdx.x * n + i;
+        const float v = xr[i] * inv * w[i];
+        if constexpr (Packed) mx::put_block(v, out, pos, gridDim.x, n);
+        else static_cast<uint16_t*>(out)[pos] = to_bf16(v);
+    }
+}
+
+__global__ void bf16_mxfp8_kernel(const uint16_t* x, int n, void* out) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const size_t pos = (size_t) blockIdx.x * n + i;
+        mx::put_block(__uint_as_float((uint32_t) x[pos] << 16), out, pos, gridDim.x, n);
+    }
 }
 
 // grid (rows, 3): y 0 q, 1 k, 2 v
@@ -105,11 +120,15 @@ __global__ void softmax_kernel(const float* s, int n, uint16_t* p) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) p[(size_t) blockIdx.x * n + i] = to_bf16(__expf(row[i] - m) * inv);
 }
 
-__global__ void swiglu_kernel(const float* gu, int f, uint16_t* out) {
+template<bool Packed>
+__global__ void swiglu_kernel(const float* gu, int f, void* out) {
     const float* row = gu + (size_t) blockIdx.x * 2 * f;
     for (int i = threadIdx.x; i < f; i += blockDim.x) {
         const float g = row[i];
-        out[(size_t) blockIdx.x * f + i] = to_bf16(g / (1.f + __expf(-g)) * row[f + i]);
+        const size_t pos = (size_t) blockIdx.x * f + i;
+        const float v = g / (1.f + __expf(-g)) * row[f + i];
+        if constexpr (Packed) mx::put_block(v, out, pos, gridDim.x, f);
+        else static_cast<uint16_t*>(out)[pos] = to_bf16(v);
     }
 }
 
@@ -137,8 +156,18 @@ void v_patches(const float* planar, int gx, int gy, int patch, float* out, void*
 }
 
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream) {
-    rms_bf16_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    rms_rows_kernel<false><<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
     check("v_rms_bf16");
+}
+
+void v_rms_mxfp8(const float* x, const float* w, int rows, int n, float eps, void* out, void* stream) {
+    rms_rows_kernel<true><<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    check("v_rms_mxfp8");
+}
+
+void v_bf16_mxfp8(const uint16_t* x, int rows, int n, void* out, void* stream) {
+    bf16_mxfp8_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, n, out);
+    check("v_bf16_mxfp8");
 }
 
 void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
@@ -153,8 +182,13 @@ void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stre
 }
 
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream) {
-    swiglu_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(gu, f, out);
+    swiglu_kernel<false><<<rows, kThreads, 0, (cudaStream_t) stream>>>(gu, f, out);
     check("v_swiglu");
+}
+
+void v_swiglu_mxfp8(const float* gu, int rows, int f, void* out, void* stream) {
+    swiglu_kernel<true><<<rows, kThreads, 0, (cudaStream_t) stream>>>(gu, f, out);
+    check("v_swiglu_mxfp8");
 }
 
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream) {

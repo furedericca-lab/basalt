@@ -7,6 +7,16 @@
     ],
     "symbols": {}
   },
+  "src/models/mistral5/vision.cpp": {
+    "anchors": [],
+    "definition_pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {}
+  },
   "tools/convert/checkpoint_mistral5.py": {
     "anchors": [],
     "definition_pages": [
@@ -49,5 +59,13 @@
         ".wiki/how-to/nano-mxfp8-pack-verification.md#nano-layout-verification"
       ]
     }
+  },
+  "tools/mistral5_reference.py": {
+    "anchors": [],
+    "definition_pages": [],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {}
   }
 }
