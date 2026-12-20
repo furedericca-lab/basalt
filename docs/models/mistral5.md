@@ -30,8 +30,8 @@ python3 tools/convert/convert.py \
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
-- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
-  the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
+- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, vision patch/merger/adapter: BF16 as stored.
+  New conversions store the token embedding and Pixtral attention/MLP block matrices as MXFP8; older packs retain BF16. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
 ## Architecture
@@ -125,13 +125,13 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
-when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights staged in page-locked RAM. In the original BF16 pack the staging was 3.1 GiB and a picture borrowed
+up to 0.85 GiB on the card during encoding. The fork keeps the block matrices packed on the host and widens only the active
+products on the card; see [the handoff](../precision/mistral5-nano-handoff.md) for expected sizes and outstanding GPU measurements. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
 
-Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
+Checked on the original BF16 pack on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
 turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
 runs them against a server; the encoder's rows against a float32 reference of the tower

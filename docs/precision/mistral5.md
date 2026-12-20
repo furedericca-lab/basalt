@@ -5,6 +5,9 @@ BF16: its routed experts are MXFP4, the format they were trained in, and no BF16
 the release's own bits. The method is the [quality suite](quality-suite.md); the pack and its converter are in
 [model file](../model-file/mistral5.md), the model in its [guide](../models/mistral5.md).
 
+The published quality figures below are from the **original** Nano pack. They have not been remeasured on Blackfrost
+or on this fork's default MXFP8 token embedding and Pixtral block matrices. [Fork validation and test procedure](mistral5-nano-handoff.md).
+
 ## Where each stage rounds
 
 | Part | Format |
@@ -12,8 +15,9 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Routed experts, and the MTP block's | MXFP4 (E2M1 codes, a power-of-two UE8M0 scale per 32 values), the release's nibbles and scales repacked bit for bit (ggml type 39); no gate matrix, an up and a down |
 | Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16 |
 | DeltaProduct projections, output head | MXFP8 with the smallest power-of-two scale per 32 values that brings the largest magnitude within 448, rounded once from BF16 |
-| Routers, latent projections, decay and beta projections, the indexer's keys and head weights, token embedding | BF16 as stored |
-| Vision tower, merger, adapter | BF16 as stored |
+| Token embedding and Pixtral attention/MLP block matrices (new conversions) | MXFP8 under computed block-32 scales; older BF16 packs are accepted |
+| Routers, latent projections, decay and beta projections, the indexer's keys and head weights | BF16 as stored |
+| Vision patch, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
 | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
@@ -35,7 +39,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
-- **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
+- **Vision:** the encoder runs BF16 products with BF16 activations and FP32 accumulation. The new format expands each active matrix from packed storage just before its product. On the original BF16 pack: Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
   Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).

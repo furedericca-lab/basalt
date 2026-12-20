@@ -9,10 +9,10 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
                           dense MLP, indexer q, MTP input projection): MXFP8 (type 46) with those scales, one rounding
                           from BF16
-                        - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
+                        - GDP projections, output head, token embedding and the Pixtral attention/MLP weights: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
-                        - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
-                          vision tower: BF16 as stored
+                        - routers, latent projections, GDP decay/beta, indexer k and head weights, vision patch,
+                          merger and adapter: BF16 as stored
                         - norms, convolutions, decays, residual logits, router biases: F32
   tokenizer/*, meta   from params.json and tekken.json (tiktoken ranks as byte-level BPE merges)
 
@@ -221,7 +221,7 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, *, legacy_bf16=False):
         self.ck, self.g = ck, g
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
@@ -254,7 +254,11 @@ class Plan:
             self.moe(b, p, H, g, wide=True)
         self.f32("output_norm", "norm.weight", [H])
         self.f32("readout", "wide_residual_readout.read_logit", [3])
-        self.bf16("token_embd", "tok_embeddings.weight", [g.vocab, H])
+        # Only verification of older packs uses legacy_bf16. New Nano packs have one format.
+        if not legacy_bf16:
+            self.mx("token_embd", ["tok_embeddings.weight"], [g.vocab], H, own=True)
+        else:
+            self.bf16("token_embd", "tok_embeddings.weight", [g.vocab, H])
         self.mx("output", ["output.weight"], [g.vocab], H, own=True)
         if g.mtp:
             p, b = "mtp_layers.0.", "mtp."
@@ -266,7 +270,7 @@ class Plan:
             self.sdsa(b, p, H, q_rows, g)
             self.moe(b, p, H, g, wide=False)
         if vision:
-            self.vision()
+            self.vision(legacy_bf16)
 
     # ---- producers
     def add(self, name, type_name, shape, fn, how):
@@ -304,6 +308,8 @@ class Plan:
 
     def mx(self, name, srcs, rows, cols, own=False):
         """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
+        if cols % 128:
+            raise S.ConvertError(f"{name}: MXFP8 needs a multiple of 128 columns, got {cols}")
         for s, r in zip(srcs, rows):
             self.ck.need(s, "BF16", [r, cols])
             if not own:
@@ -338,7 +344,15 @@ class Plan:
         self.mx(b + "shexp_up", [p + "shared_experts.w1.weight"], [g.ff_exp], H)
         self.mx(b + "shexp_down", [p + "shared_experts.w2.weight"], [H], g.ff_exp)
 
-    def vision(self):
+    def vision(self, legacy_bf16):
+        def matrix(name, srcs, rows, cols):
+            if not legacy_bf16:
+                self.mx(name, srcs, rows, cols, own=True)
+            elif len(srcs) == 1:
+                self.bf16(name, srcs[0], [rows[0], cols])
+            else:
+                self.bf16_cat(name, srcs, rows, cols)
+
         ve = self.ck.params["vision_encoder"]
         W, F = int(ve["hidden_size"]), int(ve["intermediate_size"])
         ps = int(ve["patch_size"])
@@ -348,11 +362,11 @@ class Plan:
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
             self.f32(b + "attn_norm", p + "attention_norm.weight", [W])
             self.f32(b + "ffn_norm", p + "ffn_norm.weight", [W])
-            self.bf16_cat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
-                                           p + "attention.wv.weight"], [W, W, W], W)
-            self.bf16(b + "attn_out", p + "attention.wo.weight", [W, W])
-            self.bf16_cat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
-            self.bf16(b + "ffn_down", p + "feed_forward.w2.weight", [W, F])
+            matrix(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
+                                    p + "attention.wv.weight"], [W, W, W], W)
+            matrix(b + "attn_out", [p + "attention.wo.weight"], [W], W)
+            matrix(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
+            matrix(b + "ffn_down", [p + "feed_forward.w2.weight"], [W], F)
         m = int(ve["spatial_merge_size"])
         self.f32("v.pre_proj_norm", "pre_mm_projector_norm.weight", [W])
         self.bf16("v.merger", "patch_merger.merging_layer.weight", [W, W * m * m])

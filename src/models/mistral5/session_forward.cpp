@@ -62,13 +62,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                m_.gather_streams(w_.io, rows, w_.streams, w_.hn, stream_);
                 body(w_, rows, head, keys, true);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    m_.gather_streams(w_.io, rows, w_.streams, w_.hn, stream_);
                     body(w_, rows, head, keys, true);
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
@@ -80,7 +80,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    m_.gather_streams(w_.io, rows, w_.streams, w_.hn, stream_);
                     body(w_, rows, head, keys, true);
                     ok = true;
                 }

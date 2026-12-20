@@ -71,13 +71,16 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
     # the tensor table against the plan
     g = M.Geometry(ck.params)
     vision = any(n.startswith("v.") for n in meta["tensors"])
-    plan = M.Plan(ck, g, vision)
+    # Older packs stored both the embedding and all Pixtral matrices in BF16; rebuild their original
+    # plan. One discriminator prevents mixed or mislabeled encodings from passing verification.
+    legacy = meta["tensors"].get("token_embd", {}).get("type_id") == M.TYPE_ID["BF16"]
+    plan = M.Plan(ck, g, vision, legacy_bf16=legacy)
     experts = M.Experts(ck, g)
     if [i[0] for i in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
     kv = M.model_kv(ck, g, meta["name"], vision)
 
-    gpath, goff, _ = m.at("gguf")
+    gpath, goff, gsize = m.at("gguf")
     epath, eoff, _ = m.at("experts")
     gmap = np.memmap(gpath, dtype=np.uint8, mode="r")
     emap = np.memmap(epath, dtype=np.uint8, mode="r")
@@ -110,8 +113,12 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
         for name, type_name, shape, fn, how in plan.items:
             t = meta["tensors"].get(name)
             nbytes = M.Plan.type_bytes(type_name, shape)
-            if t is None or t["type"] != type_name or t["shape"] != list(reversed(shape)) or t["bytes"] != nbytes:
+            if (t is None or t.get("type_id") != M.TYPE_ID[type_name] or t.get("type") != type_name
+                    or t.get("shape") != list(reversed(shape)) or t.get("bytes") != nbytes or t.get("how") != how):
                 bad(f"{name}: type, shape or size differs from the plan")
+                continue
+            if not isinstance(t.get("offset"), int) or not 0 <= t["offset"] <= gsize - nbytes:
+                bad(f"{name}: offset or byte count outside gguf")
                 continue
             if t["offset"] % TENSOR_ALIGN:
                 bad(f"{name}: not aligned")

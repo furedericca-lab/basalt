@@ -97,8 +97,10 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
-    const uint16_t* embedding() const { return embd_dev_; }
-    const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    /// Gather only the selected token rows, from mapped RAM or the VRAM fallback.
+    void gather_tokens(const int32_t* ids, int rows, float* out, void* stream) const;
+    void gather_streams(const int32_t* ids, int rows, float* streams, float* row_scratch, void* stream) const;
+    bool host_token(int id, float* out) const;   ///< one special token for an image prompt
     const Mx8& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
@@ -168,8 +170,10 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
-    uint16_t* embd_host_ = nullptr;
-    uint16_t* embd_dev_ = nullptr;
+    uint8_t* embd_host_ = nullptr;
+    uint8_t* embd_dev_ = nullptr;
+    size_t embd_row_bytes_ = 0;
+    bool embd_mxfp8_ = false;
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;

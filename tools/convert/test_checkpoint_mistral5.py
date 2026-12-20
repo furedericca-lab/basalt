@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE.parent))
 
 import checkpoint_mistral5 as M  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import ModelFile  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
 
 N_BYTE_TOKENS, N_MERGED = 256, 6
@@ -185,11 +185,56 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual((t["blk.1.attn_qkv"]["type"], t["blk.1.attn_qkv"]["how"]), ("MXFP8", "mxfp8_release"))
         self.assertEqual(t["blk.1.attn_qkv"]["bytes"], (256 + 128 + 128) * 132)   # q rows, k, v: a 128-column row is 132 bytes
         self.assertEqual(t["output"]["type"], "MXFP8")
-        self.assertEqual(t["token_embd"]["type"], "BF16")
+        self.assertEqual(t["token_embd"]["type"], "MXFP8")
         self.assertEqual(t["blk.0.attn_norm"]["type"], "F32")
-        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "MXFP8")
         for name, e in t.items():
             self.assertEqual(e["offset"] % M.TENSOR_ALIGN, 0, name)
+
+    def test_new_precision_legacy_and_mixed_pack(self):
+        # Reconstruct the exact pre-change matrix bytes directly from the fake checkpoint, independently
+        # of Plan. The release's original order matters (notably Q/K/V and gate/up), not only the lengths.
+        ck = M.Checkpoint(self.root)
+        baseline = {"token_embd": ck.values("tok_embeddings.weight")}
+        for layer in range(params()["vision_encoder"]["num_hidden_layers"]):
+            b, p = f"v.blk.{layer}.", f"vision_encoder.transformer.layers.{layer}."
+            for target, names in {"attn_qkv": ["attention.wq", "attention.wk", "attention.wv"],
+                                  "attn_out": ["attention.wo"], "ffn_gate_up": ["feed_forward.w1", "feed_forward.w3"],
+                                  "ffn_down": ["feed_forward.w2"]}.items():
+                baseline[b + target] = np.concatenate([ck.values(p + key + ".weight") for key in names])
+        mf = ModelFile(str(self.out))
+        raw = mf.read("gguf")
+        for mixed in (False, True):
+            out = pathlib.Path(self.td.name) / ("mixed.basalt" if mixed else "legacy.basalt")
+            meta = json.loads(mf.read("meta"))
+            records = meta["tensors"]
+            w = ModelWriter(str(out))
+            for section in mf.names():
+                if section == "meta":
+                    w.add_bytes(section, json.dumps(meta).encode())
+                elif section == "gguf":
+                    blocks = []
+                    for name, t in records.items():
+                        payload = raw[t["offset"]:t["offset"] + t["bytes"]]
+                        if name in baseline:
+                            values = baseline[name]
+                            self.assertEqual((t["type_id"], t["how"]), (M.MXFP8, "mxfp8_own"), name)
+                            self.assertEqual(payload, M.mxfp8_scaled(values, None), name)
+                            if not mixed or name != "v.blk.1.ffn_down":
+                                payload = bf16(values).tobytes()
+                                t.update(type_id=30, type="BF16", how="bf16", bytes=len(payload))
+                        blocks.append(payload)
+                    for t, off in zip(records.values(), w.add_parts("gguf", blocks, M.TENSOR_ALIGN)):
+                        t["offset"] = off
+                else:
+                    w.add_bytes(section, mf.read(section))
+            w.close()
+            r = verify(out, self.root)
+            if mixed:
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("v.blk.1.ffn_down", r.stdout)
+            else:
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_mxfp8_with_the_releases_scales(self):
         ck = M.Checkpoint(self.root)
@@ -207,6 +252,9 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual(convert(self.root, out, "--no-vision").returncode, 0)
         meta = json.loads(ModelFile(str(out)).read("meta"))
         self.assertFalse(any(n.startswith("v.") for n in meta["tensors"]))
+        self.assertEqual(meta["tensors"]["token_embd"]["type_id"], M.MXFP8)
+        r = verify(out, self.root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("mistral5.vision.block_count", meta["gguf_kv"])
 
     def test_verify_accepts_the_pack(self):
@@ -230,6 +278,23 @@ class TestMistral5Pack(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertIn("FAIL", r.stdout)
 
+    def test_verify_refuses_valid_checksum_with_out_of_section_tensor(self):
+        src = ModelFile(str(self.out))
+        target = pathlib.Path(self.td.name) / "bad-offset.basalt"
+        w = ModelWriter(str(target))
+        for name in src.names():
+            buf = src.read(name)
+            if name == "meta":
+                meta = json.loads(buf)
+                meta["tensors"]["token_embd"]["offset"] = src.section("gguf")[1]
+                buf = json.dumps(meta).encode()
+            w.add_bytes(name, buf)
+        w.close()
+        self.assertTrue(ModelFile(str(target)).verify("meta"))
+        r = verify(target, self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("token_embd: offset or byte count outside gguf", r.stdout)
+
     def test_verify_refuses_another_release(self):
         other = pathlib.Path(self.td.name) / "other"
         make_release(other, np.random.default_rng(6))
@@ -238,6 +303,22 @@ class TestMistral5Pack(unittest.TestCase):
 
 
 class Mxfp8ScaledValidation(unittest.TestCase):
+    def test_two_rows_two_blocks_against_hand_encoded_values(self):
+        # +448 fixes each block's scale. Check the 4 scale bytes precede 128 E4M3FN bytes,
+        # including signed codes, subnormals and unequal scales across groups, blocks and rows.
+        vals = np.array([448., -448., 1., -2., .5, 1. / 512, -1. / 512, 0.] * 4, np.float32)
+        codes = bytes([0x7e, 0xfe, 0x38, 0xc0, 0x30, 0x01, 0x81, 0x00] * 4)
+        shifts = np.arange(-8, 8).reshape(2, 2, 4)
+        x = np.ldexp(vals, shifts[:, :, :, None]).reshape(2, 256)
+        want = b"".join(bytes((ex + 127).tolist()) + codes * 4 for row in shifts for ex in row)
+        self.assertEqual(M.mxfp8_scaled(x, None), want)
+
+    def test_bad_mx_row_width_is_rejected_before_writing(self):
+        prm = params()
+        prm["vision_encoder"]["intermediate_size"] = 257
+        with self.assertRaisesRegex(S.ConvertError, "ffn_down: MXFP8 needs a multiple of 128"):
+            M.Plan(Recorder(prm), M.Geometry(prm), True)
+
     def test_validation_error_drains_pending_results(self):
         # Avoid forking a multithreaded test runner.
         ctx = multiprocessing.get_context("spawn")

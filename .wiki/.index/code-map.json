@@ -1,0 +1,53 @@
+{
+  "docs/precision/mistral5-nano-handoff.md": {
+    "anchors": [],
+    "definition_pages": [],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {}
+  },
+  "tools/convert/checkpoint_mistral5.py": {
+    "anchors": [],
+    "definition_pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {}
+  },
+  "tools/convert/test_checkpoint_mistral5.py": {
+    "anchors": [],
+    "definition_pages": [],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {}
+  },
+  "tools/convert/verify_mistral5.py": {
+    "anchors": [
+      {
+        "file": "tools/convert/verify_mistral5.py",
+        "id": "nano-layout-verification",
+        "kind": "function",
+        "page": ".wiki/how-to/nano-mxfp8-pack-verification.md",
+        "role": "defines",
+        "symbol": "verify",
+        "target": ".wiki/how-to/nano-mxfp8-pack-verification.md#nano-layout-verification"
+      }
+    ],
+    "definition_pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md",
+      ".wiki/how-to/nano-mxfp8-pack-verification.md#nano-layout-verification"
+    ],
+    "pages": [
+      ".wiki/how-to/nano-mxfp8-pack-verification.md"
+    ],
+    "symbols": {
+      "verify": [
+        ".wiki/how-to/nano-mxfp8-pack-verification.md#nano-layout-verification"
+      ]
+    }
+  }
+}

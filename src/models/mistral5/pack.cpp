@@ -135,7 +135,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " has no place in the gguf section";
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const uint64_t rel = t.get("offset")->u64();
+        if (rel > sec->bytes || r.bytes > sec->bytes - rel) {
+            err = path + ": tensor " + name + " extends outside gguf";
+            return false;
+        }
+        r.offset = sec->offset + rel;
         p.tensors.emplace(name, std::move(r));
     }
 

@@ -38,6 +38,8 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream,
                     const float* scale = nullptr);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
+/// Expand one MXFP8 matrix (a multiple of 256 elements) for a BF16 cuBLAS product.
+void mxfp8_to_bf16(const void* src, int64_t n, uint16_t* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table (`row_bytes` per row; the table may be mapped
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).  `hot` (optional): a device copy of the
 /// table's first `n_hot` rows, read instead of the table for those ids (the same bytes).

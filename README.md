@@ -156,6 +156,8 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 ## Documentation
 
+Fork-specific Nano validation: [checklist](.wiki/how-to/nano-mxfp8-pack-verification.md) · [scope and handoff](.scopes/nano-mxfp8-embed-vision/nano-mxfp8-embed-vision-contract.md).
+
 - **About:** [what Basalt is and who makes it](docs/about.md).
 - **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),

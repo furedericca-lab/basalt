@@ -1,17 +1,21 @@
 # Mistral 5 Nano pack
 
-The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consolidated release alone
+The original published pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) was built from Mistral's consolidated release alone
 ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), revision
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, Mistral 5 Ecosystem Open-Weight License): `consolidated-*.safetensors`,
 `params.json` and `tekken.json`. The MTP drafter's block is in the release. [checkpoint_mistral5.py](../../tools/convert/checkpoint_mistral5.py)
 is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--drafter` and `--head`
 do not apply.
 
-The built pack is on Hugging Face:
+The original pack on Hugging Face uses BF16 for embeddings and vision. The current fork still reads it:
 
 ```sh
 hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
 ```
+
+New Nano conversions store the token embedding and the Pixtral blocks’ large attention/MLP matrices in MXFP8 by
+default; there are no precision flags. Convert and run with the same fork version. See the
+[Blackfrost handoff and local acceptance commands](../precision/mistral5-nano-handoff.md).
 
 To convert it yourself:
 
@@ -36,9 +40,11 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
 | Shared experts, dense MLPs, MTP input projection | MXFP8 under the release's own block-32 scales |
 | DeltaProduct mixer projections | MXFP8, the smallest power-of-two scale per 32 values |
 | Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of it made at load; the main model verifies) |
-| Token embedding, routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
+| Token embedding | MXFP8 with block-32 computed scales; only requested token rows are decoded |
+| Routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
 | Norms, short convolutions, decay terms, residual streams' read, write and retain logits, router biases | F32 |
-| Vision tower, merger and adapter | BF16, as stored |
+| Pixtral block Q/K/V, attention output, MLP gate/up/down | MXFP8 with block-32 computed scales |
+| Vision patch, merger and adapter | BF16, as stored; vision norms are F32 |
 
 ## Sections
 
@@ -51,9 +57,9 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
   - MXFP8 (type 46, four UE8M0 scales then 128 E4M3 codes per 128 values), rounded once from BF16: under the release's
     own block-32 scales for the sparse attention's projections, the indexer's queries, the shared experts, the dense MLPs and
     the MTP input projection (`mxfp8_release`); under the smallest power-of-two scale per 32 values that brings the largest
-    magnitude within 448 for the DeltaProduct projections and the output head (`mxfp8_own`).
-  - BF16 as stored: the token embedding, the routers, the latent projections, the decay and beta projections, the indexer's
-    keys and head weights, and the vision tower, merger and adapter.
+    magnitude within 448 for the DeltaProduct projections, output head, token embedding and Pixtral block matrices (`mxfp8_own`).
+  - BF16 as stored: routers, latent projections, decay and beta projections, indexer keys and head weights, vision patch,
+    merger and adapter.
   - F32: norms, the short convolutions, decay terms, the residual streams' read, write and retain logits, router biases.
 - `tokenizer/*`: the vocabulary, merges, token types and a tokenizer file, from `tekken.json` (the byte-level ranks as
   merges; the 1,000 control tokens first).

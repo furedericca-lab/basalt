@@ -7,6 +7,7 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -46,6 +47,40 @@ void expect(bool ok, const char* what) {
 }
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
+// Together these cover the selected token rows used by the prompt and MTP, and the bounded vision
+// scratch. Distinct scales per 32 numbers and non-monotonic ids detect stride and lane-order errors.
+void test_mxfp8_rows() {
+    constexpr int W = 512, N = 3;
+    std::vector<uint8_t> packed(N * (W / 128) * 132);
+    std::vector<float> ref(N * W);
+    for (int b = 0; b < N * W / 128; ++b) {
+        auto* p = packed.data() + b * 132;
+        for (int s = 0; s < 4; ++s) p[s] = static_cast<uint8_t>(120 + (4 * b + s) % 15);
+        for (int i = 0; i < 128; ++i) {
+            const uint8_t code = static_cast<uint8_t>(((b + i) % 127) | ((i & 1) << 7));
+            p[4 + i] = code;
+            ref[b * 128 + i] = std::ldexp(e4m3(code), (int) p[i / 32] - 127);
+        }
+    }
+    const std::vector<int32_t> ids{2, 0, 2, 1};
+    auto* input = dev(packed);
+    auto* tokens = dev(ids);
+    auto* rows = zeros<float>(ids.size() * W);
+    auto* wide = zeros<uint16_t>(N * W);
+    basalt::kernels::iq_embed_rows(46, input, W / 128 * 132, tokens, ids.size(), W, rows, nullptr);
+    basalt::kernels::mxfp8_to_bf16(input, N * W, wide, nullptr);
+    const auto got = host(rows, ids.size() * W);
+    const auto mat = host(wide, N * W);
+    bool ok = true;
+    for (size_t r = 0; r < ids.size(); ++r)
+        for (int i = 0; i < W; ++i) ok = ok && (got[r * W + i] == ref[ids[r] * W + i]);
+    expect(ok, "MXFP8 selected rows: reference order and scales");
+    ok = true;
+    for (int i = 0; i < N * W; ++i) ok = ok && (bf16(mat[i]) == ref[i]);
+    expect(ok, "MXFP8 vision staging: BF16 equals reference");
+    cudaFree(input); cudaFree(tokens); cudaFree(rows); cudaFree(wide);
+}
+
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
@@ -970,6 +1005,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        test_mxfp8_rows();
         test_residual();
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <stdexcept>
 #include "basalt/log.hpp"
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -254,6 +255,22 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
     if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
+}
+
+namespace {
+__global__ void mxfp8_to_bf16_kernel(const void* src, int64_t blocks, __nv_bfloat16* dst) {
+    const int warp = threadIdx.x / 32;
+    for (int64_t b = (int64_t) blockIdx.x * 4 + warp; b < blocks; b += (int64_t) gridDim.x * 4)
+        dq_mxfp8(src, b, dst + b * 256, threadIdx.x & 31);
+}
+}  // namespace
+
+void mxfp8_to_bf16(const void* src, int64_t n, uint16_t* dst, void* stream) {
+    if (n <= 0 || n % 256) throw std::invalid_argument("mxfp8_to_bf16 requires whole 256-element tiles");
+    const int64_t blocks = n / 256;
+    const unsigned grid = (unsigned) std::min<int64_t>(65535, (blocks + 3) / 4);
+    mxfp8_to_bf16_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(src, blocks, reinterpret_cast<__nv_bfloat16*>(dst));
+    check("mxfp8_to_bf16");
 }
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
